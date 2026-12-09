@@ -1,5 +1,6 @@
 #pragma once
 #include "chunk.hpp"
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <random>
@@ -23,7 +24,7 @@ public:
     // 1600 chunks (40x40)
     std::vector<Chunk> chunks;
 
-    bool game_over{false};
+    std::atomic<bool> game_over{false};
     bool won{false};
 
     Board(int w = DEFAULT_BOARD_WIDTH, int h = DEFAULT_BOARD_HEIGHT, int mines = 200000);
@@ -65,7 +66,8 @@ public:
 
 private:
     void compute_adjacent_sums();
-    void sync_cell_to_halos(int gr, int gc);
+    void sync_cell_to_halos(int gr, int gc, int8_t vis, uint8_t flg);
+    void push_unique_affected(std::vector<int>& affected_chunks, int cid) const;
 };
 
 } // namespace minesweeper

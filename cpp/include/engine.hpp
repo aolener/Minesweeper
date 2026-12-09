@@ -38,8 +38,12 @@ public:
     // Run parallel execution engine starting from first click at (start_r, start_c)
     EngineStats run(int start_r = 0, int start_c = 0, unsigned int seed = 42);
 
+    // Run parallel execution starting from a grid of seeds_per_dim x seeds_per_dim safe cells
+    EngineStats run_seeded(int seeds_per_dim = 4, unsigned int seed = 42, bool serial = false);
+
 private:
-    void worker_loop();
+    void worker_loop(bool allow_guesses = true);
+    EngineStats collect_stats(double elapsed_ms);
 };
 
 } // namespace minesweeper

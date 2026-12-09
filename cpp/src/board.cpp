@@ -139,15 +139,17 @@ void Board::first_click(int gr, int gc, std::vector<int>& affected_chunks) {
     apply_reveal(gr, gc, affected_chunks);
 }
 
-void Board::sync_cell_to_halos(int gr, int gc) {
+void Board::push_unique_affected(std::vector<int>& affected_chunks, int cid) const {
+    if (std::find(affected_chunks.begin(), affected_chunks.end(), cid) == affected_chunks.end()) {
+        affected_chunks.push_back(cid);
+    }
+}
+
+void Board::sync_cell_to_halos(int gr, int gc, int8_t vis, uint8_t flg) {
     int owner_cid = get_chunk_for_global(gr, gc);
     if (owner_cid < 0) return;
 
     const Chunk& owner = chunks[owner_cid];
-    Coordinate local = owner.global_to_local(gr, gc);
-    int8_t vis = owner.visible[local.r][local.c];
-    uint8_t flg = owner.flags[local.r][local.c];
-
     int cr = owner.chunk_r;
     int cc = owner.chunk_c;
 
@@ -161,7 +163,6 @@ void Board::sync_cell_to_halos(int gr, int gc) {
                 int neighbor_cid = chunk_index(ncr, ncc);
                 Chunk& nchunk = chunks[neighbor_cid];
                 Coordinate nlocal = nchunk.global_to_local(gr, gc);
-                // If it falls within neighbor's 27x27 view
                 if (nlocal.r >= 0 && nlocal.r < CHUNK_VIEW_SIZE &&
                     nlocal.c >= 0 && nlocal.c < CHUNK_VIEW_SIZE) {
                     std::lock_guard<std::mutex> lock(nchunk.mtx);
@@ -183,58 +184,88 @@ bool Board::apply_reveal(int gr, int gc, std::vector<int>& affected_chunks) {
         return false;
     }
 
-    // BFS zero-cascade
+    auto try_reveal_one = [&](int r, int c, int8_t& out_val, uint8_t& out_flg, int& out_cid, bool& out_boundary) -> bool {
+        int cid = get_chunk_for_global(r, c);
+        if (cid < 0) return false;
+        Chunk& chunk = chunks[cid];
+        Coordinate local = chunk.global_to_local(r, c);
+        std::lock_guard<std::mutex> lock(chunk.mtx);
+        if (chunk.visible[local.r][local.c] != TILE_COVERED || chunk.flags[local.r][local.c]) {
+            return false;
+        }
+        out_val = ground_truth_adjacent[global_index(r, c)];
+        chunk.visible[local.r][local.c] = out_val;
+        chunk.covered_count--;
+        out_flg = chunk.flags[local.r][local.c];
+        out_cid = cid;
+        out_boundary = chunk.is_core_boundary(local.r, local.c);
+        return true;
+    };
+
+    int8_t first_val = 0;
+    uint8_t first_flg = 0;
+    int first_cid = -1;
+    bool first_boundary = false;
+    if (!try_reveal_one(gr, gc, first_val, first_flg, first_cid, first_boundary)) {
+        return true;
+    }
+
+    sync_cell_to_halos(gr, gc, first_val, first_flg);
+    push_unique_affected(affected_chunks, first_cid);
+    if (first_boundary) {
+        int cr = chunks[first_cid].chunk_r, cc = chunks[first_cid].chunk_c;
+        for (int dcr = -1; dcr <= 1; ++dcr) {
+            for (int dcc = -1; dcc <= 1; ++dcc) {
+                if (dcr == 0 && dcc == 0) continue;
+                int ncr = cr + dcr, ncc = cc + dcc;
+                if (ncr >= 0 && ncr < chunks_y && ncc >= 0 && ncc < chunks_x) {
+                    push_unique_affected(affected_chunks, chunk_index(ncr, ncc));
+                }
+            }
+        }
+    }
+
+    if (first_val != 0) {
+        return true;
+    }
+
     std::queue<Coordinate> q;
     q.push(Coordinate{gr, gc});
-
-    std::vector<bool> visited(width * height, false);
-    visited[idx] = true;
 
     while (!q.empty()) {
         Coordinate curr = q.front();
         q.pop();
 
-        int cid = get_chunk_for_global(curr.r, curr.c);
-        if (cid < 0) continue;
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int nr = curr.r + dr;
+                int nc = curr.c + dc;
+                if (!in_bounds(nr, nc)) continue;
+                int nidx = global_index(nr, nc);
+                if (ground_truth_mines[nidx]) continue;
 
-        Chunk& chunk = chunks[cid];
-        Coordinate local = chunk.global_to_local(curr.r, curr.c);
-
-        {
-            std::lock_guard<std::mutex> lock(chunk.mtx);
-            if (chunk.visible[local.r][local.c] == TILE_COVERED) {
-                int8_t val = ground_truth_adjacent[global_index(curr.r, curr.c)];
-                chunk.visible[local.r][local.c] = val;
-                chunk.covered_count--;
-            }
-        }
-
-        // Synchronize to halos of adjacent chunks
-        sync_cell_to_halos(curr.r, curr.c);
-
-        // Track affected chunk
-        if (std::find(affected_chunks.begin(), affected_chunks.end(), cid) == affected_chunks.end()) {
-            affected_chunks.push_back(cid);
-        }
-
-        // If zero-tile, cascade to neighbors
-        if (ground_truth_adjacent[global_index(curr.r, curr.c)] == 0) {
-            for (int dr = -1; dr <= 1; ++dr) {
-                for (int dc = -1; dc <= 1; ++dc) {
-                    if (dr == 0 && dc == 0) continue;
-                    int nr = curr.r + dr;
-                    int nc = curr.c + dc;
-                    if (in_bounds(nr, nc)) {
-                        int nidx = global_index(nr, nc);
-                        int ncid = get_chunk_for_global(nr, nc);
-                        if (!visited[nidx] && !ground_truth_mines[nidx]) {
-                            const Chunk& nchunk = chunks[ncid];
-                            Coordinate nloc = nchunk.global_to_local(nr, nc);
-                            if (nchunk.visible[nloc.r][nloc.c] == TILE_COVERED && !nchunk.flags[nloc.r][nloc.c]) {
-                                visited[nidx] = true;
-                                q.push(Coordinate{nr, nc});
+                int8_t nval = 0;
+                uint8_t nflg = 0;
+                int ncid = -1;
+                bool nbound = false;
+                if (try_reveal_one(nr, nc, nval, nflg, ncid, nbound)) {
+                    sync_cell_to_halos(nr, nc, nval, nflg);
+                    push_unique_affected(affected_chunks, ncid);
+                    if (nbound) {
+                        int cr = chunks[ncid].chunk_r, cc = chunks[ncid].chunk_c;
+                        for (int dcr = -1; dcr <= 1; ++dcr) {
+                            for (int dcc = -1; dcc <= 1; ++dcc) {
+                                if (dcr == 0 && dcc == 0) continue;
+                                int ncr = cr + dcr, ncc = cc + dcc;
+                                if (ncr >= 0 && ncr < chunks_y && ncc >= 0 && ncc < chunks_x) {
+                                    push_unique_affected(affected_chunks, chunk_index(ncr, ncc));
+                                }
                             }
                         }
+                    }
+                    if (nval == 0) {
+                        q.push(Coordinate{nr, nc});
                     }
                 }
             }
@@ -252,18 +283,35 @@ void Board::apply_flag(int gr, int gc, std::vector<int>& affected_chunks) {
     Chunk& chunk = chunks[cid];
     Coordinate local = chunk.global_to_local(gr, gc);
 
+    bool flagged_now = false;
+    int8_t vis = TILE_COVERED;
     {
         std::lock_guard<std::mutex> lock(chunk.mtx);
         if (chunk.visible[local.r][local.c] == TILE_COVERED && !chunk.flags[local.r][local.c]) {
             chunk.flags[local.r][local.c] = 1;
             chunk.flagged_count++;
+            vis = chunk.visible[local.r][local.c];
+            flagged_now = true;
         }
     }
 
-    sync_cell_to_halos(gr, gc);
+    if (!flagged_now) return;
 
-    if (std::find(affected_chunks.begin(), affected_chunks.end(), cid) == affected_chunks.end()) {
-        affected_chunks.push_back(cid);
+    sync_cell_to_halos(gr, gc, vis, 1);
+    push_unique_affected(affected_chunks, cid);
+
+    if (chunk.is_core_boundary(local.r, local.c)) {
+        int cr = chunk.chunk_r;
+        int cc = chunk.chunk_c;
+        for (int dcr = -1; dcr <= 1; ++dcr) {
+            for (int dcc = -1; dcc <= 1; ++dcc) {
+                if (dcr == 0 && dcc == 0) continue;
+                int ncr = cr + dcr, ncc = cc + dcc;
+                if (ncr >= 0 && ncr < chunks_y && ncc >= 0 && ncc < chunks_x) {
+                    push_unique_affected(affected_chunks, chunk_index(ncr, ncc));
+                }
+            }
+        }
     }
 }
 

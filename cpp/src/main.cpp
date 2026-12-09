@@ -7,6 +7,9 @@ int main(int argc, char* argv[]) {
     int height = minesweeper::DEFAULT_BOARD_HEIGHT; // 1000
     int mines = 200000;                            // 20% density (200,000 mines)
     int workers = 0;                               // auto (hardware concurrency)
+    unsigned int seed = 42;
+    int seeds_per_dim = 0;                         // 0 = single first-click at (0,0)
+    bool serial = false;
 
     if (argc >= 3) {
         width = std::stoi(argv[1]);
@@ -17,6 +20,14 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 5) {
         workers = std::stoi(argv[4]);
+    }
+    if (argc >= 6) {
+        seed = static_cast<unsigned int>(std::stoul(argv[5]));
+    }
+    for (int i = 6; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--serial") serial = true;
+        else if (arg == "--seeded" && i + 1 < argc) seeds_per_dim = std::stoi(argv[++i]);
     }
 
     std::cout << "=========================================================\n";
@@ -35,7 +46,9 @@ int main(int argc, char* argv[]) {
     std::cout << "Worker Threads      : " << engine.num_workers << "\n";
     std::cout << "Running solver...\n";
 
-    auto stats = engine.run(0, 0, 42);
+    auto stats = (seeds_per_dim > 0)
+        ? engine.run_seeded(seeds_per_dim, seed, serial)
+        : engine.run(0, 0, seed);
 
     std::cout << "---------------------------------------------------------\n";
     std::cout << "Execution Result    : " << (stats.won ? "WON" : (stats.game_over ? "LOST (hit mine on guess)" : "STALLED")) << "\n";
